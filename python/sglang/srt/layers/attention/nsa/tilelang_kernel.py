@@ -1318,9 +1318,17 @@ def tilelang_sparse_fwd(
     topk = indices.shape[-1]
     assert topk == 2048
 
-    if _is_hip:
+    # Detect whether the portable split-K path is needed.
+    # SM90+ (Hopper/Blackwell) can use the warp-specialized v2 kernel.
+    # SM80 (Ampere/A100) and HIP (AMD) use the portable split-K partial+combine
+    # path which only requires MMA (no WGMMA, TMA, or mbarrier).
+    _use_portable = _is_hip or (
+        not _is_hip and torch.cuda.get_device_capability()[0] < 9
+    )
+
+    if _use_portable:
         is_fp8_kv = kv.dtype in (torch.float8_e4m3fn, torch.float8_e4m3fnuz)
-        if is_fp8_kv:
+        if _is_hip and is_fp8_kv:
             if q.dtype != kv.dtype:
                 q = q.to(kv.dtype)
             if _is_gfx95_supported:
@@ -1340,10 +1348,14 @@ def tilelang_sparse_fwd(
                 threads=threads,
             )
         else:
-            if _is_gfx95_supported:
-                block_I, threads, block_per_cu, cu = 64, 256, 2, 256
+            if _is_hip:
+                if _is_gfx95_supported:
+                    block_I, threads, block_per_cu, cu = 64, 256, 2, 256
+                else:
+                    block_I, threads, block_per_cu, cu = 32, 128, 1, 304
             else:
-                block_I, threads, block_per_cu, cu = 32, 128, 1, 304
+                # CUDA SM80 (A100): conservative defaults for Ampere MMA
+                block_I, threads, block_per_cu, cu = 64, 256, 1, 108
             ni = topk // block_I
             inner_iter = _pick_inner_iter(q.shape[0], ni, cu, block_per_cu)
             kernel_partial = sparse_mla_fwd_decode_partial(

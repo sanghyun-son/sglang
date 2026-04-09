@@ -1372,11 +1372,17 @@ def tilelang_sparse_fwd(
             q.unsqueeze(0), kv.unsqueeze(0), indices.unsqueeze(0)
         )
         n_groups = ni // inner_iter
+        # Pick the largest head_per_block (up to 4) that evenly divides num_heads.
+        # With high TP (e.g., TP=32 on 128 heads -> 4 heads/rank), head_per_block=4
+        # works. With other configs the per-rank head count may not divide by 4.
+        head_per_block = 4
+        while num_heads % head_per_block != 0 and head_per_block > 1:
+            head_per_block -= 1
         kernel_combine = sparse_mla_fwd_decode_combine(
             num_heads,
             d_v,
             n_groups * block_I,
-            head_per_block=4,
+            head_per_block=head_per_block,
             block_I=block_I,
             threads=threads,
         )
